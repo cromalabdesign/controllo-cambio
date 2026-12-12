@@ -43,17 +43,18 @@ def scarica_json(url):
         return json.load(r)
 
 
-def dati_yahoo():
-    """Cambio attuale e storico orario degli ultimi 3 mesi (CHF -> EUR)."""
-    ultimo_errore = None
-    for host in ("query1", "query2"):
-        url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/CHFEUR=X"
-               "?range=3mo&interval=1h")
-        try:
-            return scarica_json(url)["chart"]["result"][0]
-        except Exception as e:  # prova il server alternativo
-            ultimo_errore = e
-    raise ultimo_errore
+def cambio_attuale():
+    """Cambio del momento CHF -> EUR (Coinbase, aggiornato di continuo)."""
+    dati = scarica_json("https://api.coinbase.com/v2/exchange-rates?currency=CHF")
+    return float(dati["data"]["rates"]["EUR"])
+
+
+def storico_bce(giorni):
+    """Cambi ufficiali giornalieri BCE CHF -> EUR degli ultimi `giorni` giorni."""
+    inizio = (datetime.date.today() - datetime.timedelta(days=giorni)).isoformat()
+    dati = scarica_json(
+        f"https://api.frankfurter.dev/v1/{inizio}..?base=CHF&symbols=EUR")
+    return [float(v["EUR"]) for _, v in sorted(dati["rates"].items())]
 
 
 def carica_stato():
@@ -94,23 +95,18 @@ def main():
         sys.exit("Manca il segreto NTFY_TOPIC: vedi la guida, passo 4.")
 
     try:
-        dati = dati_yahoo()
+        attuale = cambio_attuale()
+        storico = storico_bce(GIORNI)
     except Exception as e:
         # Errore temporaneo: nessun problema, riprova tra 5 minuti.
-        print(f"Impossibile leggere il cambio adesso ({e}). Riprovo al prossimo giro.")
+        print(f"Impossibile leggere il cambio adesso ({e!r}). Riprovo al prossimo giro.")
+        if TEST:
+            notifica("PROVA - Cambio CHF-EUR",
+                     f"Il telefono riceve le notifiche, ma il cambio non e' leggibile: {e!r}")
         return
 
-    meta = dati["meta"]
-    attuale = float(meta["regularMarketPrice"])
-    ora_dato = datetime.datetime.fromtimestamp(meta["regularMarketTime"], datetime.timezone.utc)
     adesso = datetime.datetime.now(datetime.timezone.utc)
-
-    # Storico: solo i valori degli ultimi GIORNI giorni
-    limite = adesso.timestamp() - GIORNI * 86400
-    chiusure = dati["indicators"]["quote"][0]["close"]
-    storico = [c for t, c in zip(dati["timestamp"], chiusure)
-               if c is not None and t >= limite]
-    if len(storico) < 50:
+    if len(storico) < 10:
         print(f"Storico troppo corto ({len(storico)} valori), riprovo dopo.")
         return
 
@@ -120,7 +116,7 @@ def main():
     meglio_di = 100 * sum(1 for c in storico if c < attuale) / len(storico)
 
     print(f"Cambio attuale: 1 CHF = {attuale:.4f} EUR "
-          f"(dato delle {ora_dato.astimezone(ROMA):%d/%m %H:%M} ora italiana)")
+          f"({adesso.astimezone(ROMA):%d/%m %H:%M} ora italiana)")
     print(f"Ultimi {GIORNI} giorni: media {media:.4f}, massimo {massimo:.4f}, "
           f"soglia 10% migliore {soglia:.4f}. Meglio del {meglio_di:.0f}% del periodo.")
 
@@ -138,9 +134,9 @@ def main():
         print("Notifica di prova inviata.")
         return
 
-    # Mercato fermo (weekend/festivi): il dato e' vecchio, non avvisare.
-    if (adesso - ora_dato).total_seconds() > 30 * 60:
-        print("Il dato non e' aggiornato (mercato chiuso?): nessun avviso.")
+    # Weekend: mercato chiuso, non avvisare.
+    if adesso.astimezone(ROMA).weekday() >= 5:
+        print("Weekend, mercato chiuso: nessun avviso.")
         return
 
     if attuale < soglia:
